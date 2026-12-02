@@ -150,6 +150,17 @@ means `802 mm`), based on the reported unit's scale. The MQTT payload does
 not declare a unit. Units without a distance publication have no Distance
 entity.
 Negative or non-finite distance readings are rejected and logged.
+The first valid distance is published immediately; subsequent readings are
+published when they differ from the last reported distance by the selected
+minimum (50 mm by default). After the first valid reading, the Home Assistant
+select offers 0, 10, 25, 50, 100, 250, 500, and 1000 mm; zero publishes every
+valid reading. The choice persists in the plugin's tablet-local storage, which
+is not included in settings exports or fleet sync; clearing that storage resets
+the choice to 50 mm. If
+plugin storage is unavailable or cannot be read, the control is unavailable,
+the default is used, and the error is reported when distance is detected.
+Smaller changes still keep the reading fresh, but do not change the reported
+value. The periodic refresh re-sends that reported value.
 
 The prefix is not fixed: any topic ending in `/switch1/status`,
 `/switch2/status`, `/door1/status`, or `/door2/status` is recognized.
@@ -331,7 +342,7 @@ backlight therefore appear only on units that publish their readings or status.
 Any valid RGB power, brightness, or color status detects the RGB backlight.
 
 Every 60 seconds the plugin re-sends the last received temperature,
-humidity, distance, door, and switch states to Kiosk Satellite. A reading
+humidity, door, and switch states, and the last reported distance, to Kiosk Satellite. A reading
 dropped by the host therefore recovers without waiting for the OEM value to
 change. The cache is reset and existing entities are removed when the
 plugin starts or its settings change. Each entity reappears after its next

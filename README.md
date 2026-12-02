@@ -30,6 +30,14 @@ for that feature. Not every tablet has or publishes every feature.
 The display backlight is separate from the RGB light and is not controlled
 by this plugin.
 
+By default, distance updates are sent when the reading changes by at least
+50 mm (5 cm) from the last reported value, reducing small fluctuations in
+Home Assistant. A **Minimum distance change** select appears in Home Assistant
+after a valid distance reading; choose 0, 10, 25, 50, 100, 250, 500, or
+1000 mm. Zero sends every reading. The choice is stored on the tablet.
+The control requires a Kiosk Satellite version with plugin storage. Clearing
+plugin storage resets it to 50 mm.
+
 The plugin always hosts its local MQTT broker and can optionally restart a
 stopped built-in MQTT client. External-only recovery mode is no longer available.
 

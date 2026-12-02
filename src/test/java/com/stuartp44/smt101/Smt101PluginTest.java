@@ -6,6 +6,8 @@ import java.io.DataOutputStream;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -19,6 +21,7 @@ import me.jxl.kiosk.plugins.PluginHost;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -27,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class Smt101PluginTest {
     private final AtomicLong now = new AtomicLong(1_000_000L);
+    @TempDir Path storage;
     private FakeHost host;
     private Smt101Plugin plugin;
 
@@ -651,6 +655,116 @@ class Smt101PluginTest {
     }
 
     @Test
+    void filtersDistanceChangesRelativeToLastReportedValue() {
+        plugin.handleMqttMessage("office/distance", "800");
+        plugin.handleMqttMessage("office/distance", "849");
+        plugin.handleMqttMessage("office/distance", "825");
+        assertEquals(sorted("sensor.distance=800.0"), sorted(host.published));
+
+        plugin.handleMqttMessage("office/distance", "850");
+        plugin.handleMqttMessage("office/distance", "801");
+        plugin.handleMqttMessage("office/distance", "800");
+        assertEquals(sorted("sensor.distance=800.0", "sensor.distance=850.0", "sensor.distance=800.0"),
+                sorted(host.published));
+    }
+
+    @Test
+    void filteredDistanceReadingsKeepEntityFreshWithoutChangingRefreshValue() {
+        plugin.handleMqttMessage("office/distance", "800");
+        now.addAndGet(Smt101Plugin.READING_MAX_AGE_MS - 1L);
+        plugin.handleMqttMessage("office/distance", "849");
+        now.addAndGet(1L);
+        host.published.clear();
+
+        plugin.refreshEntityStates();
+        assertEquals(sorted("sensor.distance=800.0"), sorted(host.published));
+        now.addAndGet(Smt101Plugin.READING_MAX_AGE_MS - 1L);
+        host.published.clear();
+        plugin.refreshEntityStates();
+        assertEquals(sorted("sensor.distance=null"), sorted(host.published));
+
+        host.published.clear();
+        plugin.handleMqttMessage("office/distance", "801");
+        assertEquals(sorted("sensor.distance=801.0"), sorted(host.published));
+    }
+
+    @Test
+    void distanceControlAppearsOnlyAfterDetectionAndPersistsAcrossRestart() throws Exception {
+        assertEquals(null, host.distanceControlState);
+        plugin.handleMqttMessage("office/distance", "-1");
+        assertEquals(null, host.distanceControlState);
+        plugin.handleMqttMessage("office/distance", "800");
+        assertEquals("50 mm", host.distanceControlState);
+        host.distanceControlPublished = new CountDownLatch(1);
+        plugin.onEvent("select.distance_min_change", Collections.<String, Object>singletonMap("option", "100 mm"));
+        assertTrue(host.distanceControlPublished.await(2, TimeUnit.SECONDS));
+        assertEquals("100 mm", host.distanceControlState);
+        host.published.clear();
+        plugin.handleMqttMessage("office/distance", "899");
+        plugin.handleMqttMessage("office/distance", "900");
+        assertEquals(sorted("sensor.distance=900.0"), sorted(host.published));
+
+        plugin.stop();
+        startWithLocalBroker();
+        assertEquals(null, host.distanceControlState);
+        plugin.handleMqttMessage("office/distance", "800");
+        assertEquals("100 mm", host.distanceControlState);
+        host.published.clear();
+        plugin.handleMqttMessage("office/distance", "899");
+        assertTrue(host.published.isEmpty());
+
+        host.distanceControlPublished = new CountDownLatch(1);
+        plugin.onEvent("select.distance_min_change", Collections.<String, Object>singletonMap("option", "0 mm"));
+        assertTrue(host.distanceControlPublished.await(2, TimeUnit.SECONDS));
+        plugin.handleMqttMessage("office/distance", "801");
+        plugin.handleMqttMessage("office/distance", "801");
+        assertEquals(sorted("sensor.distance=801.0", "sensor.distance=801.0"), sorted(host.published));
+    }
+
+    @Test
+    void distanceControlRejectsInvalidSelectionsAndStorageFailures() throws Exception {
+        plugin.handleMqttMessage("office/distance", "800");
+        host.distanceControlPublished = new CountDownLatch(1);
+        plugin.onEvent("select.distance_min_change", Collections.<String, Object>singletonMap("option", "51 mm"));
+        assertTrue(host.distanceControlPublished.await(2, TimeUnit.SECONDS));
+        assertEquals("50 mm", host.distanceControlState);
+        assertEquals(1, host.logsContaining("Invalid distance threshold selection").size());
+
+        Files.createDirectory(storage.resolve("distance-min-change.txt"));
+        host.distanceControlPublished = new CountDownLatch(1);
+        plugin.onEvent("select.distance_min_change", Collections.<String, Object>singletonMap("option", "100 mm"));
+        assertTrue(host.distanceControlPublished.await(2, TimeUnit.SECONDS));
+        assertEquals("50 mm", host.distanceControlState);
+        assertTrue(host.lastStatusError);
+        assertEquals(1, host.logsContaining("Could not save distance threshold").size());
+        host.published.clear();
+        plugin.handleMqttMessage("office/distance", "850");
+        assertEquals(sorted("sensor.distance=850.0"), sorted(host.published));
+    }
+
+    @Test
+    void distanceControlReportsUnsupportedOrInvalidStorage() throws Exception {
+        host.storageSupported = false;
+        host.brokerStarted = new CountDownLatch(1);
+        plugin.configure(Collections.<String, Object>emptyMap());
+        assertTrue(host.brokerStarted.await(2, TimeUnit.SECONDS));
+        plugin.handleMqttMessage("office/distance", "800");
+        assertEquals(null, host.distanceControlState);
+        assertTrue(host.lastStatusError);
+        assertEquals(1, host.logsContaining("plugin storage is not supported").size());
+
+        Files.write(storage.resolve("distance-min-change.txt"), "invalid".getBytes(StandardCharsets.UTF_8));
+        host.storageSupported = true;
+        host.brokerStarted = new CountDownLatch(1);
+        plugin.configure(Collections.<String, Object>emptyMap());
+        assertTrue(host.brokerStarted.await(2, TimeUnit.SECONDS));
+        plugin.handleMqttMessage("office/distance", "800");
+        assertEquals(null, host.distanceControlState);
+        assertTrue(host.lastStatusError);
+        assertEquals(1, host.logsContaining("Invalid saved distance threshold").size());
+    }
+
+    @Test
     void createsOnlyEntitiesWhoseOwnValidPublicationsHaveArrived() {
         plugin.refreshEntityStates();
         assertTrue(host.published.isEmpty());
@@ -1039,7 +1153,7 @@ class Smt101PluginTest {
         return list;
     }
 
-    private static final class FakeHost implements PluginHost {
+    private final class FakeHost implements PluginHost {
         volatile CountDownLatch configured = new CountDownLatch(1);
         volatile CountDownLatch diagnosticPublished = new CountDownLatch(1);
         final Map<String, String> diagnostics = Collections.synchronizedMap(new LinkedHashMap<String, String>());
@@ -1057,6 +1171,9 @@ class Smt101PluginTest {
         final List<String> logs = Collections.synchronizedList(new ArrayList<String>());
         final List<String> removedSensors = Collections.synchronizedList(new ArrayList<String>());
         volatile Map<String, Object> distanceMetadata;
+        volatile String distanceControlState;
+        volatile CountDownLatch distanceControlPublished = new CountDownLatch(1);
+        volatile boolean storageSupported = true;
         volatile Map<String, Object> lastLightState;
         volatile String[] lightEffects;
         volatile int lightUpdates;
@@ -1083,6 +1200,28 @@ class Smt101PluginTest {
                 throw new IllegalStateException(message);
             }
             published.add(id + "=" + state);
+        }
+
+        @Override
+        public String dataDirectory() {
+            if (!storageSupported) {
+                throw new UnsupportedOperationException("Plugin storage is unavailable");
+            }
+            return storage.toString();
+        }
+
+        @Override
+        public void publishSelect(String key, String name, String[] options, String state) {
+            assertEquals("distance_min_change", key);
+            assertEquals("Minimum distance change", name);
+            distanceControlState = state;
+            distanceControlPublished.countDown();
+        }
+
+        @Override
+        public void removeSelect(String key) {
+            assertEquals("distance_min_change", key);
+            distanceControlState = null;
         }
 
         @Override

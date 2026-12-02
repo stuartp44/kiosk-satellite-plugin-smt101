@@ -1,5 +1,6 @@
 package com.stuartp44.smt101;
 
+import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -81,6 +82,10 @@ public final class Smt101Plugin implements KioskPlugin {
     private final Map<String, Long> lastFailureLogMs = new ConcurrentHashMap<String, Long>();
     private final Map<String, Integer> suppressedFailures = new ConcurrentHashMap<String, Integer>();
     private final Map<String, Long> lastReceivedMs = new ConcurrentHashMap<String, Long>();
+    private int distanceMinChangeMm = Smt101DistanceControl.DEFAULT_MM;
+    private Smt101DistanceControl distanceControl;
+    private String distanceControlError;
+    private boolean distanceControlPublished;
     private final AtomicBoolean sessionRevoked = new AtomicBoolean(false);
     // 0 disables the silence check; set when the broker starts and on every MQTT publication.
     private volatile long lastMqttActivityMs;
@@ -149,6 +154,21 @@ public final class Smt101Plugin implements KioskPlugin {
 
     @Override
     public void onEvent(final String event, Map<String, Object> payload) {
+        if (("select." + Smt101DistanceControl.KEY).equals(event)) {
+            final Object option = payload == null ? null : payload.get("option");
+            final long generation = mqttBrokerGeneration;
+            try {
+                executor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        applyDistanceThreshold(option, generation);
+                    }
+                });
+            } catch (RejectedExecutionException exception) {
+                safeLog("Distance threshold change could not be queued: " + summarize(exception));
+            }
+            return;
+        }
         if (!"switch.switch1".equals(event) && !"switch.switch2".equals(event)
                 && !("light." + RGB_BACKLIGHT_KEY).equals(event)) {
             return;
@@ -453,6 +473,7 @@ public final class Smt101Plugin implements KioskPlugin {
             mqttDiscoveryStartedMs = clock.nowMillis();
             waitingForFirstPublication = true;
             mqttDiscoveryTimeoutReported = false;
+            initializeDistanceControl();
         }
         automaticMqttRecoveryEnabled = resolvedConfig.isAutomaticMqttRecoveryEnabled();
         mqttRecovery.configure(resolvedConfig.isAutomaticMqttRecoveryEnabled(),
@@ -679,10 +700,23 @@ public final class Smt101Plugin implements KioskPlugin {
             publishHumidity(value);
             recordCapability(HUMIDITY_NAME);
         } else if (type == Smt101MqttBroker.ReadingType.DISTANCE) {
-            lastKnownStates.put("sensor.distance", value);
             lastReceivedMs.put("sensor.distance", Long.valueOf(now));
-            publishDistance(value);
+            Double lastReported = (Double) lastKnownStates.get("sensor.distance");
+            if (lastReported == null
+                    || Math.abs(value.doubleValue() - lastReported.doubleValue()) >= distanceMinChangeMm) {
+                lastKnownStates.put("sensor.distance", value);
+                publishDistance(value);
+            }
+            boolean firstDistance = !detectedCapabilities.contains(DISTANCE_NAME);
             recordCapability(DISTANCE_NAME);
+            if (firstDistance) {
+                if (distanceControlError != null) {
+                    safeLog("Distance threshold control unavailable: " + distanceControlError);
+                    safeStatus("Distance threshold control unavailable: " + distanceControlError, true);
+                } else {
+                    publishDistanceControl();
+                }
+            }
         }
     }
 
@@ -717,6 +751,9 @@ public final class Smt101Plugin implements KioskPlugin {
         synchronized (stateLock) {
             publishMqttDiagnostic(true);
             publishMqttPayload(true);
+            if (detectedCapabilities.contains(DISTANCE_NAME) && distanceControl != null) {
+                publishDistanceControl();
+            }
             for (Map.Entry<String, Object> entry : lastKnownStates.entrySet()) {
                 String id = entry.getKey();
                 Object state = entry.getValue();
@@ -870,6 +907,66 @@ public final class Smt101Plugin implements KioskPlugin {
         safePublishSensor("distance", DISTANCE_NAME, sensorMetadata("mm", "distance", 0), value);
     }
 
+    private void initializeDistanceControl() {
+        distanceControl = null;
+        distanceControlError = null;
+        distanceMinChangeMm = Smt101DistanceControl.DEFAULT_MM;
+        try {
+            String directory = host.dataDirectory();
+            if (directory == null || directory.isEmpty()) {
+                distanceControlError = "plugin storage returned an empty path";
+                return;
+            }
+            Smt101DistanceControl control = new Smt101DistanceControl(directory);
+            distanceMinChangeMm = control.load();
+            distanceControl = control;
+        } catch (NoSuchMethodError | UnsupportedOperationException exception) {
+            distanceControlError = "plugin storage is not supported by this Kiosk Satellite version";
+        } catch (IOException | SecurityException exception) {
+            distanceControlError = summarize(exception);
+        }
+    }
+
+    private void applyDistanceThreshold(Object option, long generation) {
+        synchronized (stateLock) {
+            if (!running || generation != mqttBrokerGeneration
+                    || !detectedCapabilities.contains(DISTANCE_NAME) || distanceControl == null) {
+                return;
+            }
+            int value = Smt101DistanceControl.parseOption(option);
+            if (value < 0) {
+                safeLog("Invalid distance threshold selection.");
+                publishDistanceControl();
+                return;
+            }
+            try {
+                distanceControl.save(value);
+                distanceMinChangeMm = value;
+                publishDistanceControl();
+            } catch (IOException | SecurityException exception) {
+                String message = "Could not save distance threshold: " + summarize(exception);
+                safeLog(message);
+                safeStatus(message, true);
+                publishDistanceControl();
+            }
+        }
+    }
+
+    private void publishDistanceControl() {
+        PluginHost pluginHost = host;
+        if (!running || pluginHost == null || distanceControl == null) {
+            return;
+        }
+        try {
+            pluginHost.publishSelect(Smt101DistanceControl.KEY, Smt101DistanceControl.NAME,
+                    Smt101DistanceControl.OPTIONS.clone(), Smt101DistanceControl.option(distanceMinChangeMm));
+            distanceControlPublished = true;
+            clearPublishFailure("select." + Smt101DistanceControl.KEY);
+        } catch (RuntimeException exception) {
+            reportPublishFailure("select." + Smt101DistanceControl.KEY, distanceMinChangeMm, exception);
+        }
+    }
+
     private void scheduleStateRefresh() {
         try {
             executor.scheduleWithFixedDelay(new Runnable() {
@@ -928,6 +1025,19 @@ public final class Smt101Plugin implements KioskPlugin {
         safeRemoveBinarySensor("door1");
         safeRemoveBinarySensor("door2");
         synchronized (stateLock) {
+            if (distanceControlPublished) {
+                try {
+                    PluginHost pluginHost = host;
+                    if (pluginHost != null) {
+                        pluginHost.removeSelect(Smt101DistanceControl.KEY);
+                    }
+                } catch (RuntimeException exception) {
+                    if (running) {
+                        safeLog("Failed to remove distance threshold control: " + summarize(exception));
+                    }
+                }
+                distanceControlPublished = false;
+            }
             lastPublishedMqttDiagnostic = null;
             detectedCapabilities.clear();
             waitingForFirstPublication = false;

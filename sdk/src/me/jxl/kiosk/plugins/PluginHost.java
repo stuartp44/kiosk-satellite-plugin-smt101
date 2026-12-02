@@ -25,6 +25,7 @@ public interface PluginHost {
     void log(String message);
     default String nativeLibraryPath(String name) { throw new UnsupportedOperationException("SDK 1 required"); }
     default String packagePath() { throw new UnsupportedOperationException("SDK 1 required"); }
+    default String dataDirectory() { throw new UnsupportedOperationException("Plugin storage is unavailable"); }
     default void status(String message, boolean error) { throw new UnsupportedOperationException("SDK 1 required"); }
     default void saveSettings(Map<String, Object> values) { throw new UnsupportedOperationException("SDK 1 required"); }
     default void publishLight(String key, String name, String[] effects, Map<String, Object> state) { throw new UnsupportedOperationException("SDK 1 required"); }
