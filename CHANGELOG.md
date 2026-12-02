@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/stuartp44/kiosk-satellite-plugin-smt101/compare/v0.4.1...v0.5.0) (2026-12-02)
+
+
+### Features
+
+* implement minimum distance change control for distance readings ([#21](https://github.com/stuartp44/kiosk-satellite-plugin-smt101/issues/21)) ([05b9bd0](https://github.com/stuartp44/kiosk-satellite-plugin-smt101/commit/05b9bd0fd5e38098cb35f73403a49ec9b4c755f6))
+
 ## [0.4.1](https://github.com/stuartp44/kiosk-satellite-plugin-smt101/compare/v0.4.0...v0.4.1) (2026-11-24)
 
 
